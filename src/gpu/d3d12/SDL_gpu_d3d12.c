@@ -680,7 +680,8 @@ static DXGI_FORMAT SDLToD3D12_VertexFormat[] = {
     DXGI_FORMAT_R16G16_UNORM,       // USHORT2_NORM
     DXGI_FORMAT_R16G16B16A16_UNORM, // USHORT4_NORM
     DXGI_FORMAT_R16G16_FLOAT,       // HALF2
-    DXGI_FORMAT_R16G16B16A16_FLOAT  // HALF4
+    DXGI_FORMAT_R16G16B16A16_FLOAT, // HALF4
+    DXGI_FORMAT_R10G10B10A2_UNORM   // R10G10B10A2_UNORM
 };
 SDL_COMPILE_TIME_ASSERT(SDLToD3D12_VertexFormat, SDL_arraysize(SDLToD3D12_VertexFormat) == SDL_GPU_VERTEXELEMENTFORMAT_MAX_ENUM_VALUE);
 
@@ -914,6 +915,10 @@ struct D3D12Renderer
     WinPixEventRuntimeFns winpixeventruntimeFns;
 #endif
     ID3D12Debug *d3d12Debug;
+#if !(defined(SDL_PLATFORM_XBOXONE) || defined(SDL_PLATFORM_XBOXSERIES))
+    ID3D12InfoQueue *debugInfoQueue;
+    BOOL InfoQueueMessageCallbackSupported;
+#endif
     BOOL supportsTearing;
     SDL_SharedObject *d3d12_dll;
     ID3D12Device *device;
@@ -1199,11 +1204,11 @@ struct D3D12TextureDownload
 {
     D3D12Buffer *destinationBuffer;
     D3D12Buffer *temporaryBuffer;
-    Uint32 width;
-    Uint32 height;
+    Uint32 rows;
     Uint32 depth;
     Uint32 bufferOffset;
     Uint32 bytesPerRow;
+    Uint32 rowPitch;
     Uint32 bytesPerDepthSlice;
     Uint32 alignedBytesPerRow;
 };
@@ -1250,12 +1255,19 @@ static void D3D12_ReleaseWindow(SDL_GPURenderer *driverData, SDL_Window *window)
 static bool D3D12_Wait(SDL_GPURenderer *driverData);
 static bool D3D12_WaitForFences(SDL_GPURenderer *driverData, bool waitAll, SDL_GPUFence *const *fences, Uint32 numFences);
 static void D3D12_INTERNAL_ReleaseBlitPipelines(SDL_GPURenderer *driverData);
+static void D3D12_INTERNAL_DrainInfoQueueMessages(D3D12Renderer *renderer);
 
 // Helpers
 
 static Uint32 D3D12_INTERNAL_Align(Uint32 location, Uint32 alignment)
 {
     return (location + (alignment - 1)) & ~(alignment - 1);
+}
+
+// Block compressed footprints and copy boxes must cover whole blocks, even for mip levels smaller than a block
+static Uint32 D3D12_INTERNAL_AlignToBlock(Uint32 size, SDL_GPUTextureFormat format)
+{
+    return D3D12_INTERNAL_Align(size, Texture_GetBlockWidth(format));
 }
 
 // Xbox Hack
@@ -1720,6 +1732,10 @@ static void D3D12_INTERNAL_DestroyRenderer(D3D12Renderer *renderer)
         ID3D12CommandQueue_Release(renderer->commandQueue);
         renderer->commandQueue = NULL;
     }
+    if (renderer->debugInfoQueue) {
+        ID3D12InfoQueue_Release(renderer->debugInfoQueue);
+        renderer->debugInfoQueue = NULL;
+    }
     if (renderer->device) {
         ID3D12Device_Release(renderer->device);
         renderer->device = NULL;
@@ -1979,7 +1995,7 @@ static void D3D12_INTERNAL_TextureTransitionToDefaultUsage(
 static D3D12_RESOURCE_STATES D3D12_INTERNAL_DefaultBufferResourceState(
     D3D12Buffer *buffer)
 {
-    D3D12_RESOURCE_STATES states = (D3D12_RESOURCE_STATES)0;
+    D3D12_RESOURCE_STATES states = D3D12_RESOURCE_STATE_COMMON;
 
     if (buffer->container->usage & SDL_GPU_BUFFERUSAGE_VERTEX) {
         states |= D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
@@ -2141,7 +2157,7 @@ static void D3D12_INTERNAL_SetPipelineStateName(
     ID3D12PipelineState *pipelineState,
     const char *text
 ) {
-    if (renderer->debug_mode && text != NULL) {
+    if (text != NULL) {
         WCHAR *wchar_text = WIN_UTF8ToStringW(text);
         ID3D12PipelineState_SetName(
             pipelineState,
@@ -2155,7 +2171,7 @@ static void D3D12_INTERNAL_SetResourceName(
     ID3D12Resource *resource,
     const char *text
 ) {
-    if (renderer->debug_mode && text != NULL) {
+    if (text != NULL) {
         WCHAR *wchar_text = WIN_UTF8ToStringW(text);
         ID3D12Resource_SetName(
             resource,
@@ -2172,17 +2188,15 @@ static void D3D12_SetBufferName(
     D3D12Renderer *renderer = (D3D12Renderer *)driverData;
     D3D12BufferContainer *container = (D3D12BufferContainer *)buffer;
 
-    if (renderer->debug_mode && text != NULL) {
-        SDL_free(container->debugName);
+    SDL_free(container->debugName);
 
-        container->debugName = SDL_strdup(text);
+    container->debugName = SDL_strdup(text);
 
-        for (Uint32 i = 0; i < container->bufferCount; i += 1) {
-            D3D12_INTERNAL_SetResourceName(
-                renderer,
-                container->buffers[i]->handle,
-                text);
-        }
+    for (Uint32 i = 0; i < container->bufferCount; i += 1) {
+        D3D12_INTERNAL_SetResourceName(
+            renderer,
+            container->buffers[i]->handle,
+            text);
     }
 }
 
@@ -2194,17 +2208,15 @@ static void D3D12_SetTextureName(
     D3D12Renderer *renderer = (D3D12Renderer *)driverData;
     D3D12TextureContainer *container = (D3D12TextureContainer *)texture;
 
-    if (renderer->debug_mode && text != NULL) {
-        SDL_free(container->debugName);
+    SDL_free(container->debugName);
 
-        container->debugName = SDL_strdup(text);
+    container->debugName = SDL_strdup(text);
 
-        for (Uint32 i = 0; i < container->textureCount; i += 1) {
-            D3D12_INTERNAL_SetResourceName(
-                renderer,
-                container->textures[i]->resource,
-                text);
-        }
+    for (Uint32 i = 0; i < container->textureCount; i += 1) {
+        D3D12_INTERNAL_SetResourceName(
+            renderer,
+            container->textures[i]->resource,
+            text);
     }
 }
 
@@ -3031,7 +3043,7 @@ static SDL_GPUComputePipeline *D3D12_CreateComputePipeline(
     computePipeline->header.numUniformBuffers = createinfo->num_uniform_buffers;
     SDL_SetAtomicInt(&computePipeline->referenceCount, 0);
 
-    if (renderer->debug_mode && SDL_HasProperty(createinfo->props, SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_NAME_STRING)) {
+    if (SDL_HasProperty(createinfo->props, SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_NAME_STRING)) {
         D3D12_INTERNAL_SetPipelineStateName(
             renderer,
             computePipeline->pipelineState,
@@ -3274,7 +3286,7 @@ static SDL_GPUGraphicsPipeline *D3D12_CreateGraphicsPipeline(
 
     SDL_SetAtomicInt(&pipeline->referenceCount, 0);
 
-    if (renderer->debug_mode && SDL_HasProperty(createinfo->props, SDL_PROP_GPU_GRAPHICSPIPELINE_CREATE_NAME_STRING)) {
+    if (SDL_HasProperty(createinfo->props, SDL_PROP_GPU_GRAPHICSPIPELINE_CREATE_NAME_STRING)) {
         D3D12_INTERNAL_SetPipelineStateName(
             renderer,
             pipeline->pipelineState,
@@ -4310,13 +4322,6 @@ static void D3D12_INTERNAL_CycleActiveBuffer(
     container->bufferCount += 1;
 
     container->activeBuffer = buffer;
-
-    if (renderer->debug_mode && container->debugName != NULL) {
-        D3D12_INTERNAL_SetResourceName(
-            renderer,
-            container->activeBuffer->handle,
-            container->debugName);
-    }
 }
 
 static D3D12Buffer *D3D12_INTERNAL_PrepareBufferForWrite(
@@ -4709,6 +4714,7 @@ static void D3D12_BindGraphicsPipeline(
     d3d12CommandBuffer->needFragmentSamplerBind = true;
     d3d12CommandBuffer->needFragmentStorageTextureBind = true;
     d3d12CommandBuffer->needFragmentStorageBufferBind = true;
+    d3d12CommandBuffer->needVertexBufferBind = true;
 
     for (i = 0; i < MAX_UNIFORM_BUFFERS_PER_STAGE; i += 1) {
         d3d12CommandBuffer->needVertexUniformBufferBind[i] = true;
@@ -5934,8 +5940,12 @@ static void D3D12_UploadToTexture(
     Uint32 blockSize;
     Uint32 rowPitch;
     Uint32 blockHeight;
+    Uint32 blockRows;
+    Uint32 bytesPerRow;
     Uint32 alignedRowPitch;
     Uint32 rowsPerSlice = source->rows_per_layer;
+    Uint32 footprintWidth;
+    Uint32 footprintHeight;
     Uint32 bytesPerSlice;
     Uint32 alignedBytesPerSlice;
     bool needsRealignment;
@@ -5976,21 +5986,24 @@ static void D3D12_UploadToTexture(
     blockSize = SDL_GPUTextureFormatTexelBlockSize(textureContainer->header.info.format);
     rowPitch = (pixelsPerRow + (blockWidth - 1)) / blockWidth * blockSize;
     blockHeight = (rowsPerSlice + (blockWidth - 1)) / blockWidth;
+    bytesPerRow = (destination->w + (blockWidth - 1)) / blockWidth * blockSize;
+    blockRows = (destination->h + (blockWidth - 1)) / blockWidth;
+    footprintWidth = D3D12_INTERNAL_AlignToBlock(destination->w, textureContainer->header.info.format);
+    footprintHeight = D3D12_INTERNAL_AlignToBlock(destination->h, textureContainer->header.info.format);
 
-    bytesPerSlice = rowsPerSlice * rowPitch;
+    bytesPerSlice = blockHeight * rowPitch;
 
     if (renderer->UnrestrictedBufferTextureCopyPitchSupported) {
         alignedRowPitch = rowPitch;
         needsRealignment = false;
         needsPlacementCopy = false;
     } else {
-        alignedRowPitch = (destination->w + (blockWidth - 1)) / blockWidth * blockSize;
-        alignedRowPitch = D3D12_INTERNAL_Align(alignedRowPitch, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+        alignedRowPitch = D3D12_INTERNAL_Align(bytesPerRow, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
         needsRealignment = rowsPerSlice != destination->h || rowPitch != alignedRowPitch;
         needsPlacementCopy = source->offset % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT != 0;
     }
 
-    alignedBytesPerSlice = alignedRowPitch * blockHeight;
+    alignedBytesPerSlice = alignedRowPitch * blockRows;
     if (!renderer->UnrestrictedBufferTextureCopyPitchSupported && destination->d > 1 && alignedBytesPerSlice % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT != 0) {
         needsRealignment = true;
         alignedBytesPerSlice = D3D12_INTERNAL_Align(alignedBytesPerSlice, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
@@ -6019,16 +6032,16 @@ static void D3D12_UploadToTexture(
         sourceLocation.pResource = temporaryBuffer->handle;
 
         for (Uint32 sliceIndex = 0; sliceIndex < destination->d; sliceIndex += 1) {
-            for (Uint32 rowIndex = 0; rowIndex < blockHeight; rowIndex += 1) {
+            for (Uint32 rowIndex = 0; rowIndex < blockRows; rowIndex += 1) {
                 SDL_memcpy(
                     temporaryBuffer->mapPointer + (sliceIndex * alignedBytesPerSlice) + (rowIndex * alignedRowPitch),
                     transferBufferContainer->activeBuffer->mapPointer + source->offset + (sliceIndex * bytesPerSlice) + (rowIndex * rowPitch),
-                    rowPitch);
+                    bytesPerRow);
 
             }
 
-            sourceLocation.PlacedFootprint.Footprint.Width = destination->w;
-            sourceLocation.PlacedFootprint.Footprint.Height = destination->h;
+            sourceLocation.PlacedFootprint.Footprint.Width = footprintWidth;
+            sourceLocation.PlacedFootprint.Footprint.Height = footprintHeight;
             sourceLocation.PlacedFootprint.Footprint.Depth = 1;
             sourceLocation.PlacedFootprint.Offset = (sliceIndex * alignedBytesPerSlice);
 
@@ -6054,7 +6067,7 @@ static void D3D12_UploadToTexture(
         temporaryBuffer = D3D12_INTERNAL_CreateBuffer(
             d3d12CommandBuffer->renderer,
             0,
-            alignedRowPitch * blockHeight * destination->d,
+            alignedRowPitch * blockRows * destination->d,
             D3D12_BUFFER_TYPE_UPLOAD,
             NULL);
 
@@ -6065,12 +6078,12 @@ static void D3D12_UploadToTexture(
         SDL_memcpy(
             temporaryBuffer->mapPointer,
             transferBufferContainer->activeBuffer->mapPointer + source->offset,
-            alignedRowPitch * blockHeight * destination->d);
+            alignedRowPitch * blockRows * destination->d);
 
         sourceLocation.pResource = temporaryBuffer->handle;
         sourceLocation.PlacedFootprint.Offset = 0;
-        sourceLocation.PlacedFootprint.Footprint.Width = destination->w;
-        sourceLocation.PlacedFootprint.Footprint.Height = destination->h;
+        sourceLocation.PlacedFootprint.Footprint.Width = footprintWidth;
+        sourceLocation.PlacedFootprint.Footprint.Height = footprintHeight;
         sourceLocation.PlacedFootprint.Footprint.Depth = destination->d;
 
         ID3D12GraphicsCommandList_CopyTextureRegion(
@@ -6091,20 +6104,29 @@ static void D3D12_UploadToTexture(
             SDL_LogWarn(SDL_LOG_CATEGORY_GPU, "Texture upload offset not aligned to 512 bytes! This is suboptimal on D3D12!");
         }
     } else {
-        sourceLocation.pResource = transferBufferContainer->activeBuffer->handle;
-        sourceLocation.PlacedFootprint.Offset = source->offset;
-        sourceLocation.PlacedFootprint.Footprint.Width = destination->w;
-        sourceLocation.PlacedFootprint.Footprint.Height = destination->h;
-        sourceLocation.PlacedFootprint.Footprint.Depth = destination->d;
+        // D3D12 footprints don't have a slice pitch, so copy each slice separately if there is padding between them
+        Uint32 slicesPerCopy = destination->d;
+        if (rowsPerSlice != destination->h) {
+            slicesPerCopy = 1;
+        }
 
-        ID3D12GraphicsCommandList_CopyTextureRegion(
-            d3d12CommandBuffer->graphicsCommandList,
-            &destinationLocation,
-            destination->x,
-            destination->y,
-            destination->z,
-            &sourceLocation,
-            NULL);
+        sourceLocation.pResource = transferBufferContainer->activeBuffer->handle;
+        sourceLocation.PlacedFootprint.Footprint.Width = footprintWidth;
+        sourceLocation.PlacedFootprint.Footprint.Height = footprintHeight;
+        sourceLocation.PlacedFootprint.Footprint.Depth = slicesPerCopy;
+
+        for (Uint32 sliceIndex = 0; sliceIndex < destination->d; sliceIndex += slicesPerCopy) {
+            sourceLocation.PlacedFootprint.Offset = source->offset + (sliceIndex * bytesPerSlice);
+
+            ID3D12GraphicsCommandList_CopyTextureRegion(
+                d3d12CommandBuffer->graphicsCommandList,
+                &destinationLocation,
+                destination->x,
+                destination->y,
+                destination->z + sliceIndex,
+                &sourceLocation,
+                NULL);
+        }
     }
 
     D3D12_INTERNAL_TextureSubresourceTransitionToDefaultUsage(
@@ -6190,7 +6212,14 @@ static void D3D12_CopyTextureToTexture(
     destinationLocation.SubresourceIndex = destinationSubresource->index;
     destinationLocation.pResource = destinationSubresource->parent->resource;
 
-    D3D12_BOX sourceBox = { source->x, source->y, source->z, source->x + w, source->y + h, source->z + d };
+    D3D12_BOX sourceBox;
+    SDL_GPUTextureFormat format = sourceSubresource->parent->container->header.info.format;
+    sourceBox.left = source->x;
+    sourceBox.top = source->y;
+    sourceBox.front = source->z;
+    sourceBox.right = source->x + D3D12_INTERNAL_AlignToBlock(w, format);
+    sourceBox.bottom = source->y + D3D12_INTERNAL_AlignToBlock(h, format);
+    sourceBox.back = source->z + d;
 
     ID3D12GraphicsCommandList_CopyTextureRegion(
         d3d12CommandBuffer->graphicsCommandList,
@@ -6275,9 +6304,14 @@ static void D3D12_DownloadFromTexture(
     D3D12_TEXTURE_COPY_LOCATION sourceLocation;
     D3D12_TEXTURE_COPY_LOCATION destinationLocation;
     Uint32 pixelsPerRow = destination->pixels_per_row;
+    Uint32 blockWidth;
     Uint32 rowPitch;
+    Uint32 bytesPerRow;
     Uint32 alignedRowPitch;
     Uint32 rowsPerSlice = destination->rows_per_layer;
+    Uint32 blockRows;
+    Uint32 bytesPerSlice;
+    Uint32 slicesPerCopy;
     bool needsRealignment;
     bool needsPlacementCopy;
     D3D12TextureDownload *textureDownload = NULL;
@@ -6308,11 +6342,15 @@ static void D3D12_DownloadFromTexture(
         pixelsPerRow = source->w;
     }
 
-    rowPitch = BytesPerRow(pixelsPerRow, sourceContainer->header.info.format);
-
     if (rowsPerSlice == 0) {
         rowsPerSlice = source->h;
     }
+
+    blockWidth = Texture_GetBlockWidth(sourceContainer->header.info.format);
+    rowPitch = BytesPerRow(pixelsPerRow, sourceContainer->header.info.format);
+    bytesPerRow = BytesPerRow(source->w, sourceContainer->header.info.format);
+    blockRows = (source->h + (blockWidth - 1)) / blockWidth;
+    bytesPerSlice = (rowsPerSlice + (blockWidth - 1)) / blockWidth * rowPitch;
 
     if (renderer->UnrestrictedBufferTextureCopyPitchSupported) {
         alignedRowPitch = rowPitch;
@@ -6324,17 +6362,21 @@ static void D3D12_DownloadFromTexture(
         needsPlacementCopy = destination->offset % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT != 0;
     }
 
+    // D3D12 footprints don't have a slice pitch, so copy each slice separately if there is padding between them
+    slicesPerCopy = source->d;
+    if (rowsPerSlice != source->h && !needsRealignment) {
+        slicesPerCopy = 1;
+    }
+
     sourceLocation.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     sourceLocation.SubresourceIndex = sourceSubresource->index;
     sourceLocation.pResource = sourceSubresource->parent->resource;
 
-    D3D12_BOX sourceBox = { source->x, source->y, source->z, source->x + source->w, source->y + rowsPerSlice, source->z + source->d };
-
     destinationLocation.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     destinationLocation.PlacedFootprint.Footprint.Format = SDLToD3D12_TextureFormat[sourceContainer->header.info.format];
-    destinationLocation.PlacedFootprint.Footprint.Width = source->w;
-    destinationLocation.PlacedFootprint.Footprint.Height = rowsPerSlice;
-    destinationLocation.PlacedFootprint.Footprint.Depth = source->d;
+    destinationLocation.PlacedFootprint.Footprint.Width = D3D12_INTERNAL_AlignToBlock(source->w, sourceContainer->header.info.format);
+    destinationLocation.PlacedFootprint.Footprint.Height = D3D12_INTERNAL_AlignToBlock(source->h, sourceContainer->header.info.format);
+    destinationLocation.PlacedFootprint.Footprint.Depth = slicesPerCopy;
     destinationLocation.PlacedFootprint.Footprint.RowPitch = alignedRowPitch;
 
     if (needsRealignment || needsPlacementCopy) {
@@ -6348,7 +6390,7 @@ static void D3D12_DownloadFromTexture(
         textureDownload->temporaryBuffer = D3D12_INTERNAL_CreateBuffer(
             d3d12CommandBuffer->renderer,
             0,
-            alignedRowPitch * rowsPerSlice * source->d,
+            alignedRowPitch * blockRows * source->d,
             D3D12_BUFFER_TYPE_DOWNLOAD,
             NULL);
 
@@ -6359,21 +6401,19 @@ static void D3D12_DownloadFromTexture(
 
         textureDownload->destinationBuffer = destinationBuffer;
         textureDownload->bufferOffset = destination->offset;
-        textureDownload->width = source->w;
-        textureDownload->height = rowsPerSlice;
+        textureDownload->rows = blockRows;
         textureDownload->depth = source->d;
-        textureDownload->bytesPerRow = rowPitch;
-        textureDownload->bytesPerDepthSlice = rowPitch * rowsPerSlice;
+        textureDownload->bytesPerRow = bytesPerRow;
+        textureDownload->rowPitch = rowPitch;
+        textureDownload->bytesPerDepthSlice = bytesPerSlice;
         textureDownload->alignedBytesPerRow = alignedRowPitch;
 
         destinationLocation.pResource = textureDownload->temporaryBuffer->handle;
-        destinationLocation.PlacedFootprint.Offset = 0;
         if (d3d12CommandBuffer->renderer->debug_mode) {
             SDL_LogWarn(SDL_LOG_CATEGORY_GPU, "Texture pitch or offset not aligned properly! This is suboptimal on D3D12!");
         }
     } else {
         destinationLocation.pResource = destinationBuffer->handle;
-        destinationLocation.PlacedFootprint.Offset = destination->offset;
     }
 
     D3D12_INTERNAL_TextureSubresourceTransitionFromDefaultUsage(
@@ -6381,14 +6421,24 @@ static void D3D12_DownloadFromTexture(
         D3D12_RESOURCE_STATE_COPY_SOURCE,
         sourceSubresource);
 
-    ID3D12GraphicsCommandList_CopyTextureRegion(
-        d3d12CommandBuffer->graphicsCommandList,
-        &destinationLocation,
-        0,
-        0,
-        0,
-        &sourceLocation,
-        &sourceBox);
+    for (Uint32 sliceIndex = 0; sliceIndex < source->d; sliceIndex += slicesPerCopy) {
+        D3D12_BOX sourceBox = { source->x, source->y, source->z + sliceIndex, source->x + destinationLocation.PlacedFootprint.Footprint.Width, source->y + destinationLocation.PlacedFootprint.Footprint.Height, source->z + sliceIndex + slicesPerCopy };
+
+        if (textureDownload) {
+            destinationLocation.PlacedFootprint.Offset = 0;
+        } else {
+            destinationLocation.PlacedFootprint.Offset = destination->offset + (sliceIndex * bytesPerSlice);
+        }
+
+        ID3D12GraphicsCommandList_CopyTextureRegion(
+            d3d12CommandBuffer->graphicsCommandList,
+            &destinationLocation,
+            0,
+            0,
+            0,
+            &sourceLocation,
+            &sourceBox);
+    }
 
     D3D12_INTERNAL_TextureSubresourceTransitionToDefaultUsage(
         d3d12CommandBuffer,
@@ -6600,8 +6650,8 @@ static bool D3D12_SupportsSwapchainComposition(
         SET_STRING_ERROR_AND_RETURN("Must claim window before querying swapchain composition support!", false);
     }
 
-    // Check the color space support if necessary
-    if (swapchainComposition != SDL_GPU_SWAPCHAINCOMPOSITION_SDR) {
+    // Assume that SDR and scRGB will be supported by the compositor
+    if (swapchainComposition == SDL_GPU_SWAPCHAINCOMPOSITION_HDR10_ST2084) {
         IDXGISwapChain3_CheckColorSpaceSupport(
             windowData->swapchain,
             SwapchainCompositionToColorSpace[swapchainComposition],
@@ -6879,11 +6929,13 @@ static bool D3D12_INTERNAL_ResizeSwapchain(
     }
 
     // Resize the swapchain
+    int width, height;
+    SDL_GetWindowSizeInPixels(windowData->window, &width, &height);
     HRESULT res = IDXGISwapChain_ResizeBuffers(
         windowData->swapchain,
         0, // Keep buffer count the same
-        0, // use client window width
-        0, // use client window height
+        (UINT)width,
+        (UINT)height,
         DXGI_FORMAT_UNKNOWN, // Keep the old format
         renderer->supportsTearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
     CHECK_D3D12_ERROR_AND_RETURN("Could not resize swapchain buffers", false);
@@ -6958,9 +7010,13 @@ static bool D3D12_INTERNAL_CreateSwapchain(
     // Min swapchain image count is 2
     windowData->swapchainTextureCount = SDL_clamp(renderer->allowedFramesInFlight, 2, 3);
 
+    // Use the window size rather than the client area, which is empty while minimized
+    int width, height;
+    SDL_GetWindowSizeInPixels(windowData->window, &width, &height);
+
     // Initialize the swapchain buffer descriptor
-    swapchainDesc.Width = 0;  // use client window width
-    swapchainDesc.Height = 0; // use client window height
+    swapchainDesc.Width = (UINT)width;
+    swapchainDesc.Height = (UINT)height;
     swapchainDesc.Format = swapchainFormat;
     swapchainDesc.SampleDesc.Count = 1;
     swapchainDesc.SampleDesc.Quality = 0;
@@ -7008,10 +7064,13 @@ static bool D3D12_INTERNAL_CreateSwapchain(
     CHECK_D3D12_ERROR_AND_RETURN("Could not create IDXGISwapChain3", false);
 
     if (swapchainComposition != SDL_GPU_SWAPCHAINCOMPOSITION_SDR) {
-        // Support already verified if we hit this block
-        IDXGISwapChain3_SetColorSpace1(
+        res = IDXGISwapChain3_SetColorSpace1(
             swapchain3,
             SwapchainCompositionToColorSpace[swapchainComposition]);
+        if (FAILED(res)) {
+            IDXGISwapChain3_Release(swapchain3);
+        }
+        CHECK_D3D12_ERROR_AND_RETURN("Could not set swapchain color space", false);
     }
 
     /*
@@ -7260,6 +7319,20 @@ static bool D3D12_SetAllowedFramesInFlight(
             return false;
         }
     }
+
+#if (defined(SDL_PLATFORM_XBOXONE) || defined(SDL_PLATFORM_XBOXSERIES))
+    // Update the frame interval
+    HRESULT res;
+    res = renderer->device->SetFrameIntervalX(
+        NULL,
+        D3D12XBOX_FRAME_INTERVAL_60_HZ,
+        allowedFramesInFlight,
+        D3D12XBOX_FRAME_INTERVAL_FLAG_NONE);
+    if (FAILED(res)) {
+        SDL_SetError("Could not set frame interval: %X", res);
+        return false;
+    }
+#endif
 
     return true;
 }
@@ -7766,10 +7839,10 @@ static bool D3D12_INTERNAL_CopyTextureDownload(
     CHECK_D3D12_ERROR_AND_RETURN("Failed to map destination buffer", false);
 
     for (Uint32 sliceIndex = 0; sliceIndex < download->depth; sliceIndex += 1) {
-        for (Uint32 rowIndex = 0; rowIndex < download->height; rowIndex += 1) {
+        for (Uint32 rowIndex = 0; rowIndex < download->rows; rowIndex += 1) {
             SDL_memcpy(
-                destPtr + download->bufferOffset + (sliceIndex * download->bytesPerDepthSlice) + (rowIndex * download->bytesPerRow),
-                sourcePtr + (sliceIndex * download->height) + (rowIndex * download->alignedBytesPerRow),
+                destPtr + download->bufferOffset + (sliceIndex * download->bytesPerDepthSlice) + (rowIndex * download->rowPitch),
+                sourcePtr + (sliceIndex * download->rows * download->alignedBytesPerRow) + (rowIndex * download->alignedBytesPerRow),
                 download->bytesPerRow);
         }
     }
@@ -7964,6 +8037,9 @@ static bool D3D12_INTERNAL_Submit(
 
     // Notify the command buffer that we have completed recording
     res = ID3D12GraphicsCommandList_Close(d3d12CommandBuffer->graphicsCommandList);
+#if !(defined(SDL_PLATFORM_XBOXONE) || defined(SDL_PLATFORM_XBOXSERIES))
+    D3D12_INTERNAL_DrainInfoQueueMessages(renderer);
+#endif
     CHECK_D3D12_ERROR_AND_RETURN("Failed to close command list!", false);
 
     res = ID3D12GraphicsCommandList_QueryInterface(
@@ -8122,6 +8198,9 @@ static bool D3D12_Cancel(
 
     // Notify the command buffer that we have completed recording
     res = ID3D12GraphicsCommandList_Close(d3d12CommandBuffer->graphicsCommandList);
+#if !(defined(SDL_PLATFORM_XBOXONE) || defined(SDL_PLATFORM_XBOXSERIES))
+    D3D12_INTERNAL_DrainInfoQueueMessages(renderer);
+#endif
     CHECK_D3D12_ERROR_AND_RETURN("Failed to close command list!", false);
 
     d3d12CommandBuffer->autoReleaseFence = false;
@@ -8450,11 +8529,10 @@ static void D3D12_INTERNAL_InitBlitResources(
     }
 
     // Create samplers
+    SDL_zero(samplerCreateInfo);
     samplerCreateInfo.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
     samplerCreateInfo.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
     samplerCreateInfo.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
-    samplerCreateInfo.enable_anisotropy = 0;
-    samplerCreateInfo.enable_compare = 0;
     samplerCreateInfo.mag_filter = SDL_GPU_FILTER_NEAREST;
     samplerCreateInfo.min_filter = SDL_GPU_FILTER_NEAREST;
     samplerCreateInfo.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
@@ -8796,7 +8874,7 @@ static void D3D12_INTERNAL_TryInitializeD3D12DebugInfoQueue(D3D12Renderer *rende
         D3D12_MESSAGE_SEVERITY_CORRUPTION,
         true);
 
-    ID3D12InfoQueue_Release(infoQueue);
+    renderer->debugInfoQueue = infoQueue;
 }
 
 static void WINAPI D3D12_INTERNAL_OnD3D12DebugInfoMsg(
@@ -8902,14 +8980,49 @@ static void D3D12_INTERNAL_TryInitializeD3D12DebugInfoLogger(D3D12Renderer *rend
         return;
     }
 
-    ID3D12InfoQueue1_RegisterMessageCallback(
+    res = ID3D12InfoQueue1_RegisterMessageCallback(
         infoQueue,
         D3D12_INTERNAL_OnD3D12DebugInfoMsg,
         D3D12_MESSAGE_CALLBACK_FLAG_NONE,
         NULL,
         &callbackCookie);
+    if (SUCCEEDED(res)) {
+        renderer->InfoQueueMessageCallbackSupported = true;
+    }
 
     ID3D12InfoQueue1_Release(infoQueue);
+}
+
+static void D3D12_INTERNAL_DrainInfoQueueMessages(D3D12Renderer *renderer)
+{
+    ID3D12InfoQueue *infoQueue = renderer->debugInfoQueue;
+    UINT64 count, i;
+
+    if (renderer->InfoQueueMessageCallbackSupported || infoQueue == NULL) {
+        return;
+    }
+
+    count = ID3D12InfoQueue_GetNumStoredMessages(infoQueue);
+    if (count == 0) {
+        return;
+    }
+
+    for (i = 0; i < count; i += 1) {
+        SIZE_T size = 0;
+        ID3D12InfoQueue_GetMessage(infoQueue, i, NULL, &size);
+        D3D12_MESSAGE *message = (D3D12_MESSAGE *)SDL_malloc(size);
+        if (message && SUCCEEDED(ID3D12InfoQueue_GetMessage(infoQueue, i, message, &size))) {
+            D3D12_INTERNAL_OnD3D12DebugInfoMsg(
+                message->Category,
+                message->Severity,
+                message->ID,
+                message->pDescription,
+                NULL);
+        }
+        SDL_free(message);
+    }
+
+    ID3D12InfoQueue_ClearStoredMessages(infoQueue);
 }
 #endif
 
@@ -9966,7 +10079,7 @@ static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SD
     res = renderer->device->SetFrameIntervalX(
         NULL,
         D3D12XBOX_FRAME_INTERVAL_60_HZ,
-        renderer->allowedFramesInFlight - 1,
+        renderer->allowedFramesInFlight,
         D3D12XBOX_FRAME_INTERVAL_FLAG_NONE);
     if (FAILED(res)) {
         D3D12_INTERNAL_DestroyRenderer(renderer);
@@ -10064,7 +10177,7 @@ void SDL_GDKResumeGPU(SDL_GPUDevice *device)
     res = renderer->device->SetFrameIntervalX(
         NULL,
         D3D12XBOX_FRAME_INTERVAL_60_HZ,
-        renderer->allowedFramesInFlight - 1,
+        renderer->allowedFramesInFlight,
         D3D12XBOX_FRAME_INTERVAL_FLAG_NONE);
     if (FAILED(res)) {
         SDL_LogError(SDL_LOG_CATEGORY_GPU, "Could not set frame interval: %X", res);

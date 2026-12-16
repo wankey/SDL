@@ -26,6 +26,8 @@
 #include <Metal/Metal.h>
 #include <QuartzCore/CoreAnimation.h>
 
+#include "../../video/SDL_sysvideo.h" // For SDL_IsWindowLiveResizing()
+
 #ifdef HAVE_GPU_OPENXR
 #define XR_USE_GRAPHICS_API_METAL 1
 #include "../xr/SDL_openxr_internal.h"
@@ -213,37 +215,38 @@ static MTLPixelFormat SDLToMetal_TextureFormat(SDL_GPUTextureFormat format)
 #undef RETURN_FORMAT
 
 static MTLVertexFormat SDLToMetal_VertexFormat[] = {
-    MTLVertexFormatInvalid,           // INVALID
-    MTLVertexFormatInt,               // INT
-    MTLVertexFormatInt2,              // INT2
-    MTLVertexFormatInt3,              // INT3
-    MTLVertexFormatInt4,              // INT4
-    MTLVertexFormatUInt,              // UINT
-    MTLVertexFormatUInt2,             // UINT2
-    MTLVertexFormatUInt3,             // UINT3
-    MTLVertexFormatUInt4,             // UINT4
-    MTLVertexFormatFloat,             // FLOAT
-    MTLVertexFormatFloat2,            // FLOAT2
-    MTLVertexFormatFloat3,            // FLOAT3
-    MTLVertexFormatFloat4,            // FLOAT4
-    MTLVertexFormatChar2,             // BYTE2
-    MTLVertexFormatChar4,             // BYTE4
-    MTLVertexFormatUChar2,            // UBYTE2
-    MTLVertexFormatUChar4,            // UBYTE4
-    MTLVertexFormatChar2Normalized,   // BYTE2_NORM
-    MTLVertexFormatChar4Normalized,   // BYTE4_NORM
-    MTLVertexFormatUChar2Normalized,  // UBYTE2_NORM
-    MTLVertexFormatUChar4Normalized,  // UBYTE4_NORM
-    MTLVertexFormatShort2,            // SHORT2
-    MTLVertexFormatShort4,            // SHORT4
-    MTLVertexFormatUShort2,           // USHORT2
-    MTLVertexFormatUShort4,           // USHORT4
-    MTLVertexFormatShort2Normalized,  // SHORT2_NORM
-    MTLVertexFormatShort4Normalized,  // SHORT4_NORM
-    MTLVertexFormatUShort2Normalized, // USHORT2_NORM
-    MTLVertexFormatUShort4Normalized, // USHORT4_NORM
-    MTLVertexFormatHalf2,             // HALF2
-    MTLVertexFormatHalf4              // HALF4
+    MTLVertexFormatInvalid,              // INVALID
+    MTLVertexFormatInt,                  // INT
+    MTLVertexFormatInt2,                 // INT2
+    MTLVertexFormatInt3,                 // INT3
+    MTLVertexFormatInt4,                 // INT4
+    MTLVertexFormatUInt,                 // UINT
+    MTLVertexFormatUInt2,                // UINT2
+    MTLVertexFormatUInt3,                // UINT3
+    MTLVertexFormatUInt4,                // UINT4
+    MTLVertexFormatFloat,                // FLOAT
+    MTLVertexFormatFloat2,               // FLOAT2
+    MTLVertexFormatFloat3,               // FLOAT3
+    MTLVertexFormatFloat4,               // FLOAT4
+    MTLVertexFormatChar2,                // BYTE2
+    MTLVertexFormatChar4,                // BYTE4
+    MTLVertexFormatUChar2,               // UBYTE2
+    MTLVertexFormatUChar4,               // UBYTE4
+    MTLVertexFormatChar2Normalized,      // BYTE2_NORM
+    MTLVertexFormatChar4Normalized,      // BYTE4_NORM
+    MTLVertexFormatUChar2Normalized,     // UBYTE2_NORM
+    MTLVertexFormatUChar4Normalized,     // UBYTE4_NORM
+    MTLVertexFormatShort2,               // SHORT2
+    MTLVertexFormatShort4,               // SHORT4
+    MTLVertexFormatUShort2,              // USHORT2
+    MTLVertexFormatUShort4,              // USHORT4
+    MTLVertexFormatShort2Normalized,     // SHORT2_NORM
+    MTLVertexFormatShort4Normalized,     // SHORT4_NORM
+    MTLVertexFormatUShort2Normalized,    // USHORT2_NORM
+    MTLVertexFormatUShort4Normalized,    // USHORT4_NORM
+    MTLVertexFormatHalf2,                // HALF2
+    MTLVertexFormatHalf4,                // HALF4
+    MTLVertexFormatUInt1010102Normalized // R10G10B10A2_UNORM
 };
 SDL_COMPILE_TIME_ASSERT(SDLToMetal_VertexFormat, SDL_arraysize(SDLToMetal_VertexFormat) == SDL_GPU_VERTEXELEMENTFORMAT_MAX_ENUM_VALUE);
 
@@ -1070,7 +1073,7 @@ static SDL_GPUComputePipeline *METAL_CreateComputePipeline(
         MTLComputePipelineDescriptor *descriptor = [MTLComputePipelineDescriptor new];
         descriptor.computeFunction = libraryFunction.function;
 
-        if (renderer->debugMode && SDL_HasProperty(createinfo->props, SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_NAME_STRING)) {
+        if (SDL_HasProperty(createinfo->props, SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_NAME_STRING)) {
             const char *name = SDL_GetStringProperty(createinfo->props, SDL_PROP_GPU_COMPUTEPIPELINE_CREATE_NAME_STRING, NULL);
             descriptor.label = @(name);
         }
@@ -1221,7 +1224,7 @@ static SDL_GPUGraphicsPipeline *METAL_CreateGraphicsPipeline(
             pipelineDescriptor.vertexDescriptor = vertexDescriptor;
         }
 
-        if (renderer->debugMode && SDL_HasProperty(createinfo->props, SDL_PROP_GPU_GRAPHICSPIPELINE_CREATE_NAME_STRING)) {
+        if (SDL_HasProperty(createinfo->props, SDL_PROP_GPU_GRAPHICSPIPELINE_CREATE_NAME_STRING)) {
             const char *name = SDL_GetStringProperty(createinfo->props, SDL_PROP_GPU_GRAPHICSPIPELINE_CREATE_NAME_STRING, NULL);
             pipelineDescriptor.label = @(name);
         }
@@ -1258,19 +1261,16 @@ static void METAL_SetBufferName(
     const char *text)
 {
     @autoreleasepool {
-        MetalRenderer *renderer = (MetalRenderer *)driverData;
         MetalBufferContainer *container = (MetalBufferContainer *)buffer;
 
-        if (renderer->debugMode && text != NULL) {
-            if (container->debugName != NULL) {
-                SDL_free(container->debugName);
-            }
+        if (container->debugName != NULL) {
+            SDL_free(container->debugName);
+        }
 
-            container->debugName = SDL_strdup(text);
+        container->debugName = SDL_strdup(text);
 
-            for (Uint32 i = 0; i < container->bufferCount; i += 1) {
-                container->buffers[i]->handle.label = @(text);
-            }
+        for (Uint32 i = 0; i < container->bufferCount; i += 1) {
+            container->buffers[i]->handle.label = @(text);
         }
     }
 }
@@ -1281,19 +1281,16 @@ static void METAL_SetTextureName(
     const char *text)
 {
     @autoreleasepool {
-        MetalRenderer *renderer = (MetalRenderer *)driverData;
         MetalTextureContainer *container = (MetalTextureContainer *)texture;
 
-        if (renderer->debugMode && text != NULL) {
-            if (container->debugName != NULL) {
-                SDL_free(container->debugName);
-            }
+        if (container->debugName != NULL) {
+            SDL_free(container->debugName);
+        }
 
-            container->debugName = SDL_strdup(text);
+        container->debugName = SDL_strdup(text);
 
-            for (Uint32 i = 0; i < container->textureCount; i += 1) {
-                container->textures[i]->handle.label = @(text);
-            }
+        for (Uint32 i = 0; i < container->textureCount; i += 1) {
+            container->textures[i]->handle.label = @(text);
         }
     }
 }
@@ -1381,7 +1378,7 @@ static SDL_GPUSampler *METAL_CreateSampler(
         samplerDesc.maxAnisotropy = (NSUInteger)((createinfo->enable_anisotropy) ? createinfo->max_anisotropy : 1);
         samplerDesc.compareFunction = (createinfo->enable_compare) ? SDLToMetal_CompareOp[createinfo->compare_op] : MTLCompareFunctionAlways;
 
-        if (renderer->debugMode && SDL_HasProperty(createinfo->props, SDL_PROP_GPU_SAMPLER_CREATE_NAME_STRING)) {
+        if (SDL_HasProperty(createinfo->props, SDL_PROP_GPU_SAMPLER_CREATE_NAME_STRING)) {
             const char *name = SDL_GetStringProperty(createinfo->props, SDL_PROP_GPU_SAMPLER_CREATE_NAME_STRING, NULL);
             samplerDesc.label = @(name);
         }
@@ -1431,7 +1428,8 @@ static SDL_GPUShader *METAL_CreateShader(
 // This function assumes that it's called from within an autorelease pool
 static MetalTexture *METAL_INTERNAL_CreateTexture(
     MetalRenderer *renderer,
-    const SDL_GPUTextureCreateInfo *createinfo)
+    const SDL_GPUTextureCreateInfo *createinfo,
+    const char *debugName)
 {
     MTLTextureDescriptor *textureDescriptor = [MTLTextureDescriptor new];
     id<MTLTexture> texture;
@@ -1487,8 +1485,8 @@ static MetalTexture *METAL_INTERNAL_CreateTexture(
     metalTexture->handle = texture;
     SDL_SetAtomicInt(&metalTexture->referenceCount, 0);
 
-    if (renderer->debugMode && SDL_HasProperty(createinfo->props, SDL_PROP_GPU_TEXTURE_CREATE_NAME_STRING)) {
-        metalTexture->handle.label = @(SDL_GetStringProperty(createinfo->props, SDL_PROP_GPU_TEXTURE_CREATE_NAME_STRING, NULL));
+    if (debugName != NULL) {
+        metalTexture->handle.label = @(debugName);
     }
 
     return metalTexture;
@@ -1517,7 +1515,8 @@ static SDL_GPUTexture *METAL_CreateTexture(
 
         texture = METAL_INTERNAL_CreateTexture(
             renderer,
-            createinfo);
+            createinfo,
+            SDL_GetStringProperty(createinfo->props, SDL_PROP_GPU_TEXTURE_CREATE_NAME_STRING, NULL));
 
         if (texture == NULL) {
             SET_STRING_ERROR_AND_RETURN("Failed to create texture", NULL);
@@ -1575,7 +1574,8 @@ static MetalTexture *METAL_INTERNAL_PrepareTextureForWrite(
 
         container->textures[container->textureCount] = METAL_INTERNAL_CreateTexture(
             renderer,
-            &container->header.info);
+            &container->header.info,
+            container->debugName);
         container->textureCount += 1;
 
         container->activeTexture = container->textures[container->textureCount - 1];
@@ -1816,12 +1816,15 @@ static void METAL_UploadToTexture(
 
         MetalTexture *metalTexture = METAL_INTERNAL_PrepareTextureForWrite(renderer, textureContainer, cycle);
 
+        Uint32 pixelsPerRow = source->pixels_per_row == 0 ? destination->w : source->pixels_per_row;
+        Uint32 rowsPerLayer = source->rows_per_layer == 0 ? destination->h : source->rows_per_layer;
+
         [metalCommandBuffer->blitEncoder
                  copyFromBuffer:bufferContainer->activeBuffer->handle
                    sourceOffset:source->offset
-              sourceBytesPerRow:BytesPerRow(destination->w, textureContainer->header.info.format)
+              sourceBytesPerRow:BytesPerRow(pixelsPerRow, textureContainer->header.info.format)
             // sourceBytesPerImage expects the stride between 2D images (slices) of a 3D texture, not the size of the entire region
-            sourceBytesPerImage:SDL_CalculateGPUTextureFormatSize(textureContainer->header.info.format, destination->w, destination->h, 1)
+            sourceBytesPerImage:SDL_CalculateGPUTextureFormatSize(textureContainer->header.info.format, pixelsPerRow, rowsPerLayer, 1)
                      sourceSize:MTLSizeMake(destination->w, destination->h, destination->d)
                       toTexture:metalTexture->handle
                destinationSlice:destination->layer
@@ -3904,12 +3907,6 @@ static bool METAL_INTERNAL_AcquireSwapchainTexture(
         drawableSize = windowData->layer.drawableSize;
         windowData->textureContainer.header.info.width = (Uint32)drawableSize.width;
         windowData->textureContainer.header.info.height = (Uint32)drawableSize.height;
-        if (swapchainTextureWidth) {
-            *swapchainTextureWidth = (Uint32)drawableSize.width;
-        }
-        if (swapchainTextureHeight) {
-            *swapchainTextureHeight = (Uint32)drawableSize.height;
-        }
 
         if (windowData->inFlightFences[windowData->frameCounter] != NULL) {
             if (block) {
@@ -3940,6 +3937,11 @@ static bool METAL_INTERNAL_AcquireSwapchainTexture(
 
         // Get the drawable and its underlying texture
         windowData->drawable = [windowData->layer nextDrawable];
+        if (windowData->drawable == nil) {
+            // This can time out, e.g. when the window is hidden or occluded.
+            // Return true to indicate that there is no error but rendering should be skipped.
+            return true;
+        }
         windowData->texture.handle = [windowData->drawable texture];
 
         // Set up presentation
@@ -3954,6 +3956,12 @@ static bool METAL_INTERNAL_AcquireSwapchainTexture(
 
         // Return the swapchain texture
         *texture = (SDL_GPUTexture *)&windowData->textureContainer;
+        if (swapchainTextureWidth) {
+            *swapchainTextureWidth = (Uint32)drawableSize.width;
+        }
+        if (swapchainTextureHeight) {
+            *swapchainTextureHeight = (Uint32)drawableSize.height;
+        }
         return true;
     }
 }
@@ -4079,6 +4087,8 @@ static bool METAL_INTERNAL_Submit(
     @autoreleasepool {
         MetalCommandBuffer *metalCommandBuffer = (MetalCommandBuffer *)commandBuffer;
         MetalRenderer *renderer = metalCommandBuffer->renderer;
+        id<MTLCommandBuffer> handle = metalCommandBuffer->handle;
+        NSMutableArray<id<CAMetalDrawable>> *transactionDrawables = nil;
 
         SDL_LockMutex(renderer->submitLock);
 
@@ -4097,7 +4107,25 @@ static bool METAL_INTERNAL_Submit(
         // Enqueue present requests, if applicable
         for (Uint32 i = 0; i < metalCommandBuffer->windowDataCount; i += 1) {
             MetalWindowData *windowData = metalCommandBuffer->windowDatas[i];
-            [metalCommandBuffer->handle presentDrawable:windowData->drawable];
+            BOOL presentWithTransaction = NO;
+            if (SDL_IsWindowLiveResizing(windowData->window) && SDL_IsMainThread()) {
+                // During a live resize we render synchronously from the window
+                // resize, so present with the Core Animation transaction to have
+                // the new frame show up in the same update as the new window size.
+                presentWithTransaction = YES;
+            }
+            if (windowData->layer.presentsWithTransaction != presentWithTransaction) {
+                windowData->layer.presentsWithTransaction = presentWithTransaction;
+            }
+            if (presentWithTransaction) {
+                // Presented after commit, below
+                if (!transactionDrawables) {
+                    transactionDrawables = [NSMutableArray array];
+                }
+                [transactionDrawables addObject:windowData->drawable];
+            } else {
+                [handle presentDrawable:windowData->drawable];
+            }
             windowData->drawable = nil;
 
             windowData->inFlightFences[windowData->frameCounter] = (SDL_GPUFence *)metalCommandBuffer->fence;
@@ -4108,7 +4136,7 @@ static bool METAL_INTERNAL_Submit(
         }
 
         // Submit the command buffer
-        [metalCommandBuffer->handle commit];
+        [handle commit];
         metalCommandBuffer->handle = nil;
 
         // Mark the command buffer as submitted
@@ -4135,6 +4163,15 @@ static bool METAL_INTERNAL_Submit(
         METAL_INTERNAL_PerformPendingDestroys(renderer);
 
         SDL_UnlockMutex(renderer->submitLock);
+
+        if (transactionDrawables) {
+            // The drawable has to be presented after the work is scheduled,
+            // so it's part of the current Core Animation transaction.
+            [handle waitUntilScheduled];
+            for (id<CAMetalDrawable> drawable in transactionDrawables) {
+                [drawable present];
+            }
+        }
 
         return true;
     }
@@ -4474,11 +4511,10 @@ static void METAL_INTERNAL_InitBlitResources(
     }
 
     // Create samplers
+    SDL_zero(createinfo);
     createinfo.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
     createinfo.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
     createinfo.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
-    createinfo.enable_anisotropy = 0;
-    createinfo.enable_compare = 0;
     createinfo.mag_filter = SDL_GPU_FILTER_NEAREST;
     createinfo.min_filter = SDL_GPU_FILTER_NEAREST;
     createinfo.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
