@@ -84,6 +84,7 @@
 #define USB_PRODUCT_8BITDO_ULTIMATE2C_WIRELESS_2_4G       0x301c
 #define USB_PRODUCT_8BITDO_ULTIMATE2C_WIRED               0x301d    // mode switch to D
 #define USB_PRODUCT_8BITDO_ULTIMATE3                      0x202f    // mode switch to BT
+#define USB_PRODUCT_8BITDO_ULTIMATE3C_PLUS                0x2067    // mode switch to BT
 #define USB_PRODUCT_AMAZON_LUNA_CONTROLLER                0x0419
 #define USB_PRODUCT_ASTRO_C40_XBOX360                     0x0024
 #define USB_PRODUCT_BACKBONE_ONE_IOS                      0x0103
@@ -100,6 +101,7 @@
 #define USB_PRODUCT_FLYDIGI_V2_APEX                       0x2501
 #define USB_PRODUCT_FLYDIGI_V2_APEX6                      0x2502
 #define USB_PRODUCT_FLYDIGI_V2_VADER                      0x2401
+#define USB_PRODUCT_GAMESIR_GAMEPAD_G7_PRO                0x1022 // Bluetooth
 #define USB_PRODUCT_GAMESIR_GAMEPAD_G7_PRO_8K             0x10B8 // Wired/2.4G/Bluetooth 8K mode
 #define USB_PRODUCT_GAMESIR_GAMEPAD_TARANTULA_8K          0x103C // Wired/2.4G/Bluetooth Tarantula 8K
 #define USB_PRODUCT_HARMONIX_WII_RB1_GUITAR               0x0004
